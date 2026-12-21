@@ -147,5 +147,15 @@ export const kitDiagnostics = /* #__PURE__ */ defineDiagnostics({
       fix: 'Pass a Standard Schema (such as a Zod, Valibot or ArkType object) to `schema`, or move the default values to `defaults`. Report it to the module author if the module is not your own.',
       docs: false,
     },
+    NUXT_B8028: {
+      why: (p: { specifier: string }) => `The Nitro virtual template \`${p.specifier}\` needs the Nuxt instance while Nitro renders it.`,
+      fix: 'Pass the `nuxt` instance from `setup()` to the template instead of calling `useNuxt()` from it. Nuxt falls back to rendering the template in the Nuxt context, which will be removed before Nuxt 5 is released. Report it to the module author if the module is not your own.',
+      docs: false,
+    },
+    NUXT_B8029: {
+      why: (p: { builder: string }) => `This project's server builder (\`${p.builder}\`) does not run Nitro, so \`useNitro()\` has no instance to return.`,
+      fix: 'Use `tryUseNitro()` and skip the Nitro-specific work when it returns nothing, or configure a `server.builder` backed by Nitro.',
+      docs: false,
+    },
   },
 })

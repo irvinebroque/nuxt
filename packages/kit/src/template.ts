@@ -1,5 +1,5 @@
 import { createHash, randomBytes } from 'node:crypto'
-import { existsSync, promises as fsp } from 'node:fs'
+import { existsSync, promises as fsp, readdirSync, statSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import process from 'node:process'
 import { setTimeout as sleep } from 'node:timers/promises'
@@ -16,9 +16,9 @@ import { DEFAULT_JS_FILE_EXTENSIONS } from './constants.ts'
 import { distDirURL, filterInPlace } from './utils.ts'
 import { directoryToURL } from './internal/esm.ts'
 import { isWithinDir } from './internal/paths.ts'
-import { resolveDeclarationPath } from './types.ts'
+import { resolveDeclarationPathSync } from './types.ts'
 import { getDirectory, resolveModuleEntryPath } from './module/install.ts'
-import { tryUseNuxt, useNuxt } from './context.ts'
+import { runWithNuxtContext, tryUseNuxt, useNuxt } from './context.ts'
 import { kitDiagnostics } from './diagnostics/kit-api.ts'
 import { resolveAlias, resolveNuxtModule } from './resolve.ts'
 import { getLayerDirectories } from './layers.ts'
@@ -235,8 +235,8 @@ export function resolveLayerPaths (dirs: LayerDirectories, projectBuildDir: stri
   }
 }
 
-async function getPathSubstitution (absolutePath: string, buildDir: string): Promise<string> {
-  return relativeWithDot(buildDir, await resolveDeclarationPath(absolutePath))
+function getPathSubstitution (absolutePath: string, buildDir: string): string {
+  return relativeWithDot(buildDir, resolveDeclarationPathSync(absolutePath))
 }
 
 // Ordered by how specific the declaration is, so a hand-written `.d.ts` wins over the source it
@@ -310,8 +310,16 @@ function pruneDependencyExcludes (config: TSConfig, candidates: Set<string>, use
   })
 }
 
-function isFile (path: string): Promise<boolean> {
-  return fsp.stat(path).then(stats => stats.isFile(), () => false)
+function statSafe (path: string) {
+  try {
+    return statSync(path, { throwIfNoEntry: false })
+  } catch {
+    return undefined
+  }
+}
+
+function isFile (path: string): boolean {
+  return statSafe(path)?.isFile() ?? false
 }
 
 /**
@@ -321,14 +329,38 @@ function isFile (path: string): Promise<boolean> {
  * but the `node` environment is resolved as `nodenext`, which does not: the target has to name a
  * real file. Returns `undefined` when nothing matches, leaving the target untouched.
  */
-async function resolveExtensionlessTarget (absolutePath: string): Promise<string | undefined> {
+function resolveExtensionlessTarget (absolutePath: string): string | undefined {
   for (const extension of TS_PATH_TARGET_EXTENSIONS) {
     const candidate = absolutePath + extension
-    if (await fsp.stat(candidate).then(s => s.isFile(), () => false)) {
+    if (isFile(candidate)) {
       return candidate
     }
   }
   return undefined
+}
+
+/**
+ * `paths` entries for an alias to a directory. TypeScript does not try `.d.mts` for an
+ * extensionless substitution or a directory index, so a directory holding them also falls back to
+ * the declaration file and the declaration index.
+ */
+function directoryPaths (alias: string, absolutePath: string, relativePath: string, dMtsCache: Map<string, boolean>): Record<string, string[]> {
+  let hasDMts = dMtsCache.get(absolutePath)
+  if (hasDMts === undefined) {
+    try {
+      hasDMts = readdirSync(absolutePath).some(entry => entry.endsWith('.d.mts'))
+    } catch {
+      hasDMts = false
+    }
+    dMtsCache.set(absolutePath, hasDMts)
+  }
+  if (!hasDMts) {
+    return { [alias]: [relativePath], [`${alias}/*`]: [`${relativePath}/*`] }
+  }
+  return {
+    [alias]: [relativePath, `${relativePath}/index.d.mts`],
+    [`${alias}/*`]: [`${relativePath}/*`, `${relativePath}/*.d.mts`, `${relativePath}/*/index.d.mts`],
+  }
 }
 
 // Exclude bridge alias types to support Volar
@@ -443,20 +475,22 @@ export async function _generateTypes (nuxt: Nuxt): Promise<GenerateTypesReturn> 
 
     // no include reaches a module registered by a path outside the project root, so the declarations
     // named after its entry are listed as files instead
+    const resolvedPath = resolveAlias(path, nuxt.options.alias)
+    if (resolvedPath[0] !== '.' && !isAbsolute(resolvedPath)) { continue }
     const entry = resolveModuleEntryPath(m.entryPath || path, nuxt)
     if (entry.includes('node_modules') || entry.startsWith(rootDirWithSlash)) { continue }
     const { dir: entryDir, name } = parse(entry)
     for (const dir of [entryDir, join(entryDir, 'dist')]) {
       for (const extension of DECLARATION_FILE_EXTENSIONS) {
         const declaration = join(dir, `${name}${extension}`)
-        if (await isFile(declaration)) {
+        if (isFile(declaration)) {
           declarationFiles.add(relativeWithDot(typesDir, declaration))
         }
       }
     }
   }
 
-  const modulePaths = await resolveNuxtModule(rootDirWithSlash, moduleEntryPaths)
+  const modulePaths = await runWithNuxtContext(nuxt, () => resolveNuxtModule(rootDirWithSlash, moduleEntryPaths))
 
   const dependencyExcludes = new Set<string>()
   const serverDependencyExcludes = new Set<string>()
@@ -589,6 +623,7 @@ export async function _generateTypes (nuxt: Nuxt): Promise<GenerateTypesReturn> 
       /* add paths object for filling-in later */
       paths: {},
       /* Possibly consider removing the following in future */
+      // eslint-disable-next-line @typescript-eslint/no-deprecated
       moduleResolution: nuxt.options.future?.typescriptBundlerResolution || (nuxt.options.experimental as any)?.typescriptBundlerResolution ? 'Bundler' : 'Node', /* implied by module: preserve */
       useDefineForClassFields: true, /* implied by target: es2022+ */
       noImplicitThis: true, /* enabled with `strict` */
@@ -677,6 +712,7 @@ export async function _generateTypes (nuxt: Nuxt): Promise<GenerateTypesReturn> 
   const serverBasePath = serverBaseUrl ? resolve(typesDir, serverBaseUrl) : typesDir
 
   const importPaths = nuxt.options.modulesDir.map(d => directoryToURL(d))
+  const dMtsCache = new Map<string, boolean>()
 
   for (const alias in aliases) {
     if (excludedAlias.some(re => re.test(alias))) {
@@ -684,7 +720,7 @@ export async function _generateTypes (nuxt: Nuxt): Promise<GenerateTypesReturn> 
     }
     const inServer = !appOnlyAlias.some(pattern => typeof pattern === 'string' ? alias === pattern : pattern.test(alias))
     let absolutePath = resolve(basePath, aliases[alias]!)
-    let stats = await fsp.stat(absolutePath).catch(() => null /* file does not exist */)
+    let stats = statSafe(absolutePath)
     if (!stats) {
       const resolvedModule = resolveModulePath(aliases[alias]!, {
         try: true,
@@ -693,7 +729,7 @@ export async function _generateTypes (nuxt: Nuxt): Promise<GenerateTypesReturn> 
       })
       if (resolvedModule) {
         absolutePath = resolvedModule
-        stats = await fsp.stat(resolvedModule).catch(() => null)
+        stats = statSafe(resolvedModule)
       }
     }
 
@@ -704,15 +740,19 @@ export async function _generateTypes (nuxt: Nuxt): Promise<GenerateTypesReturn> 
     const relativePath = relativeWithDot(typesDir, absolutePath)
     const serverRelativePath = relativeWithDot(typesDir, serverAbsolutePath)
     if (stats?.isDirectory() || aliases[alias]!.endsWith('/')) {
-      tsConfig.compilerOptions.paths[alias] = [relativePath]
-      tsConfig.compilerOptions.paths[`${alias}/*`] = [`${relativePath}/*`]
+      Object.assign(tsConfig.compilerOptions.paths, directoryPaths(alias, absolutePath, relativePath, dMtsCache))
       if (inServer) {
-        serverTsConfig.compilerOptions.paths[alias] = [serverRelativePath]
-        serverTsConfig.compilerOptions.paths[`${alias}/*`] = [`${serverRelativePath}/*`]
+        Object.assign(serverTsConfig.compilerOptions.paths, directoryPaths(alias, serverAbsolutePath, serverRelativePath, dMtsCache))
       }
     } else {
+      // a bare specifier that did not resolve has no path to substitute, and TypeScript rejects
+      // non-relative `paths` values in a config without `baseUrl`
+      if (!stats && !isAbsolute(aliases[alias]!) && !aliases[alias]!.startsWith('.')) {
+        continue
+      }
+
       const path = stats?.isFile()
-        ? await getPathSubstitution(absolutePath, typesDir)
+        ? getPathSubstitution(absolutePath, typesDir)
         // non-existent file probably shouldn't be resolved
         : aliases[alias]!
 
@@ -721,7 +761,7 @@ export async function _generateTypes (nuxt: Nuxt): Promise<GenerateTypesReturn> 
         serverTsConfig.compilerOptions.paths[alias] = [
           serverBasePath === basePath
             ? path
-            : stats?.isFile() ? await getPathSubstitution(serverAbsolutePath, typesDir) : aliases[alias]!,
+            : stats?.isFile() ? getPathSubstitution(serverAbsolutePath, typesDir) : aliases[alias]!,
         ]
       }
     }
@@ -733,7 +773,8 @@ export async function _generateTypes (nuxt: Nuxt): Promise<GenerateTypesReturn> 
   const serverReferences: TSReference[] = []
 
   // This adds types of all modules
-  const moduleTypes = await Promise.all([...nuxt.options.modules, ...nuxt.options._modules].map(async (id) => {
+  const moduleTypes = await Promise.all([...nuxt.options.modules, ...nuxt.options._modules].map(async (module) => {
+    const id = Array.isArray(module) ? module[0] : module
     if (typeof id !== 'string') { return }
 
     const resolvedId = resolveAlias(id, nuxt.options.alias)
@@ -781,7 +822,28 @@ export async function _generateTypes (nuxt: Nuxt): Promise<GenerateTypesReturn> 
     .map(dirs => dirs.root)
     .filter(root => !isWithinDir(rootDirWithSlash, root))
 
-  async function resolveConfig (tsConfig: TSConfig, declarationEntry: string) {
+  const resolvedAbsolutePathCache = new Map<string, string>()
+
+  function resolveAbsolutePathTarget (path: string): string {
+    const cached = resolvedAbsolutePathCache.get(path)
+    if (cached !== undefined) {
+      return cached
+    }
+    const stats = statSafe(path)
+    let result: string
+    if (stats?.isFile()) {
+      result = getPathSubstitution(path, typesDir)
+    } else {
+      // A declaration file next to the target wins over a directory of the same name, which is
+      // how `#app/types` resolves to `types.ts` rather than the `types/` directory beside it.
+      const resolved = resolveExtensionlessTarget(path)
+      result = relativeWithDot(typesDir, resolved ?? path)
+    }
+    resolvedAbsolutePathCache.set(path, result)
+    return result
+  }
+
+  function resolveConfig (tsConfig: TSConfig, declarationEntry: string) {
     if (isV5OrHigher) {
       Reflect.deleteProperty(tsConfig.compilerOptions!, 'baseUrl')
     }
@@ -789,20 +851,10 @@ export async function _generateTypes (nuxt: Nuxt): Promise<GenerateTypesReturn> 
     tsConfig.compilerOptions!.paths ||= {}
     for (const alias in tsConfig.compilerOptions!.paths) {
       const paths = tsConfig.compilerOptions!.paths[alias]!
-      tsConfig.compilerOptions!.paths[alias] = [...new Set(await Promise.all(paths.map(async (path: string) => {
+      tsConfig.compilerOptions!.paths[alias] = [...new Set(paths.map((path: string) => {
         if (!isAbsolute(path)) { return path }
-        const stats = await fsp.stat(path).catch(() => null /* file does not exist */)
-        if (stats?.isFile()) {
-          return getPathSubstitution(path, typesDir)
-        }
-        // A declaration file next to the target wins over a directory of the same name, which is
-        // how `#app/types` resolves to `types.ts` rather than the `types/` directory beside it.
-        const resolved = await resolveExtensionlessTarget(path)
-        if (resolved) {
-          return relativeWithDot(typesDir, resolved)
-        }
-        return relativeWithDot(typesDir, path)
-      })))]
+        return resolveAbsolutePathTarget(path)
+      }))]
     }
 
     tsConfig.compilerOptions!.paths = sortTsPaths(
@@ -821,13 +873,11 @@ export async function _generateTypes (nuxt: Nuxt): Promise<GenerateTypesReturn> 
     tsConfig.exclude = [...new Set(tsConfig.exclude!.map(p => isAbsolute(p) ? relativeWithDot(typesDir, p) : p))]
   }
 
-  await Promise.all([
-    resolveConfig(tsConfig, './nuxt.d.ts'),
-    resolveConfig(nodeTsConfig, './nuxt.node.d.ts'),
-    resolveConfig(sharedTsConfig, './nuxt.shared.d.ts'),
-    resolveConfig(serverTsConfig, './nuxt.server.d.ts'),
-    resolveConfig(legacyTsConfig, './nuxt.d.ts'),
-  ])
+  resolveConfig(tsConfig, './nuxt.d.ts')
+  resolveConfig(nodeTsConfig, './nuxt.node.d.ts')
+  resolveConfig(sharedTsConfig, './nuxt.shared.d.ts')
+  resolveConfig(serverTsConfig, './nuxt.server.d.ts')
+  resolveConfig(legacyTsConfig, './nuxt.d.ts')
 
   const renderDeclaration = (references: TSReference[], body: string[] = []) => [
     ...references.map(ref => renderReference(ref, typesDir)),
@@ -893,8 +943,10 @@ export async function writeTypes (nuxt: Nuxt): Promise<void> {
  * redoing work they have already done.
  */
 async function writeIfChanged (path: string, contents: string) {
-  const existing = await fsp.readFile(path, 'utf8').catch(() => undefined)
-  if (existing === contents) { return }
+  if (existsSync(path)) {
+    const existing = await fsp.readFile(path, 'utf8').catch(() => undefined)
+    if (existing === contents) { return }
+  }
   await writeFileAtomic(path, contents)
 }
 

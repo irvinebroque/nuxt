@@ -6,6 +6,8 @@ export default defineConfig([
     dts: { generator: 'oxc' },
     exports: { devExports: true },
     entry: ['src/index.ts'],
+    attw: { enabled: 'ci-only', level: 'error' },
+    publint: 'ci-only',
     plugins: [failOnInvalidAnnotation()],
     deps: {
       onlyBundle: [],
@@ -26,13 +28,14 @@ export default defineConfig([
         '#nuxt-compat/host',
         '#nuxt-compat/import-meta',
         '#nuxt-compat/route-rules',
+        '#internal/nuxt/paths',
       ],
     },
   },
   {
     // declarations for the files server auto-imports and the server tsconfig name by path,
     // named so that an extensionless path resolves them
-    dts: { emitDtsOnly: true },
+    dts: { dtsOnly: true },
     outDir: 'dist/runtime/',
     entry: [
       'src/runtime/cache.ts',

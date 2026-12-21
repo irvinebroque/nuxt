@@ -157,9 +157,9 @@ export const IslandsTransformPlugin = (options: ServerOnlyComponentTransformPlug
 
           if (hasNuxtClient) {
             if (!options.selectiveClient) {
-              reportOnce(pathname, code, () => componentDiagnostics.NUXT_B3007({ file: linkToAlias(id) }))
+              reportOnce(pathname, code, () => componentDiagnostics.NUXT_B3007({ file: linkToAlias(id, options.nuxt) }))
             } else if (!isVite) {
-              reportOnce(pathname, code, () => componentDiagnostics.NUXT_B3013({ file: linkToAlias(id) }))
+              reportOnce(pathname, code, () => componentDiagnostics.NUXT_B3013({ file: linkToAlias(id, options.nuxt) }))
             }
           }
 
@@ -223,6 +223,8 @@ function getPropsToString (bindings: Record<string, string>): string {
 type ChunkPluginOptions = {
   dev: boolean
   getComponents: () => Component[]
+  /** The client chunk of each component, by component name, filled in by the client build. */
+  paths: Map<string, string>
   waitForClientBuild: () => Promise<void>
 }
 
@@ -232,7 +234,7 @@ const COMPONENT_CHUNK_RESOLVED_ID_RE = /^\0nuxt-component-chunk$/
 
 export const ComponentsChunkPlugin = (options: ChunkPluginOptions): Plugin[] => {
   const chunkIds = new Map<string, string>()
-  const paths = new Map<string, string>()
+  const paths = options.paths
   return [
     {
       name: 'nuxt:components-chunk:client',

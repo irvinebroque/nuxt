@@ -1,9 +1,9 @@
 import { defu } from 'defu'
-import { applyDefaults } from 'untyped'
 import type { ModuleDefinition, ModuleOptions, ModuleSetupReturn, Nuxt, NuxtModule, NuxtOptions, ResolvedModuleOptions } from '@nuxt/schema'
 import { tryUseNuxt, useNuxt } from '../context.ts'
 import { checkNuxtCompatibility } from '../compatibility.ts'
 import { kitDiagnostics } from '../diagnostics/kit-api.ts'
+import { applyDefaults } from '../loader/apply-defaults.ts'
 
 type Awaitable<T> = T | Promise<T>
 
@@ -121,7 +121,7 @@ function _defineNuxtModule<
         warnedLegacySchema = true
         kitDiagnostics.NUXT_B8027({ name: module.meta.name || nuxtConfigOptionsKey || 'module' })
       }
-      options = await applyDefaults(module.schema as Record<string, any>, options) as any
+      options = await applyDefaults(module.schema as Record<string, any>, options)
     }
 
     // @ts-expect-error ignore type mismatch when calling `defineNuxtModule` without `.with()`
